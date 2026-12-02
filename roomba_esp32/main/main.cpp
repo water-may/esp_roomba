@@ -3,11 +3,12 @@
 #include "remote_monitor.hpp"
 #include "roomba/roomba.hpp"
 #include "server_bridge.hpp"
+#include "secrets.hpp"
 #include <esp_log.h>
 
 extern "C" void app_main() {
-    esp::updater::OtaManager::update_firmware("YOUR_WIFI", "YOUR_PASS", "http://192.168.178.62:7777/roomba.bin");
-    esp::monitor::RemoteMonitor::init("YOURIP", 8890);
+    esp::updater::OtaManager::update_firmware(secrets::kWifiSsid, secrets::kWifiPass, secrets::kOtaUrl);
+    esp::monitor::RemoteMonitor::init(secrets::kServerIp, 8890);
     esp::updater::print_current_ip();
     
     auto* vacuum = new esp::roomba::Roomba(UART_NUM_1, GPIO_NUM_25, GPIO_NUM_22, GPIO_NUM_4);    

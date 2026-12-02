@@ -15,11 +15,10 @@ public:
            gpio_num_t brc_pin = GPIO_NUM_14,
            int baud_rate = 115200);
 
-    // Hardware init & Open Interface startup
+    // hardware init & OI startup
     esp_err_t init();
     void wake();
 
-    // Mode controls
     void start();
     void dock();
     void clean();
@@ -35,7 +34,7 @@ public:
     void driveDirect(int16_t right_velocity, int16_t left_velocity);
     void stop();
 
-    // Cleaning brush motor control
+    // cleaning brush motor control
     void setMotors(bool main_brush, bool side_brush, bool vacuum);
 
 private:

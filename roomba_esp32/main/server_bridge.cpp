@@ -33,9 +33,7 @@ static inline void note_server_alive() {
     s_last_server_ms = now_ms();
 }
 
-// ------------------------------------------------------------------
-// Roomba -> Server  (telemetry) — transparent byte forwarder
-// ------------------------------------------------------------------
+// send everything you got from roomba to the ros node
 static void roomba_telemetry_task(void* pv) {
     uint8_t rx_buffer[256];
     while (true) {
@@ -48,9 +46,7 @@ static void roomba_telemetry_task(void* pv) {
     }
 }
 
-// ------------------------------------------------------------------
-// Server -> Roomba  (commands) — transparent byte forwarder
-// ------------------------------------------------------------------
+// listens command over udp and forwards to roomba
 static void command_listener_task(void* pv) {
     int sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_IP);
     struct sockaddr_in addr = {};
@@ -87,18 +83,15 @@ static void command_listener_task(void* pv) {
             esp_deep_sleep_start();
         }
 
-        // While failsafe is active the Roomba is asleep — drop commands
-        // until the recovery path wakes it back up.
+        
         if (s_in_failsafe) continue;
 
-        // Transparent forward
+      
         uart_write_bytes(UART_NUM_1, (const char*)rx_buffer, len);
     }
 }
 
-// ------------------------------------------------------------------
-// Heartbeat receiver — server -> ESP on 8890
-// ------------------------------------------------------------------
+
 static void heartbeat_listener_task(void* pv) {
     int sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_IP);
     struct sockaddr_in addr = {};
@@ -122,9 +115,7 @@ static void heartbeat_listener_task(void* pv) {
     }
 }
 
-// ------------------------------------------------------------------
-// Heartbeat sender — ESP -> server on 8892, 1 Hz, one byte 0xFE
-// ------------------------------------------------------------------
+
 static void heartbeat_sender_task(void* pv) {
     uint8_t hb = 0xFE;
     ESP_LOGI(TAG, "Heartbeat sender to UDP 8892 @ 1 Hz");
@@ -135,9 +126,7 @@ static void heartbeat_sender_task(void* pv) {
     }
 }
 
-// ------------------------------------------------------------------
-// Failsafe watchdog — 200 ms tick
-// ------------------------------------------------------------------
+
 static void failsafe_task(void* pv) {
     const uint32_t TIMEOUT_MS = 3000;
     while (true) {

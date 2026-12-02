@@ -5,7 +5,6 @@
 
 static const char *TAG = "ROOMBA";
 
-// Roomba Open Interface (OI) OpCodes
 
 
 namespace esp::roomba {
@@ -30,7 +29,6 @@ Roomba::Roomba(uart_port_t uart_num, gpio_num_t tx_pin, gpio_num_t rx_pin, gpio_
     : m_uart_num(uart_num), m_tx_pin(tx_pin), m_rx_pin(rx_pin), m_brc_pin(brc_pin), m_baud_rate(baud_rate) {}
 
 esp_err_t Roomba::init() {
-    // 1. Configure BRC pin as Open-Drain (safe for Roomba internal 5V pull-up)
     gpio_config_t io_conf = {};
     io_conf.intr_type = GPIO_INTR_DISABLE;
     io_conf.mode = GPIO_MODE_OUTPUT_OD;
@@ -39,10 +37,8 @@ esp_err_t Roomba::init() {
     io_conf.pull_up_en = GPIO_PULLUP_ENABLE;
     gpio_config(&io_conf);
 
-    // Release BRC initially
     gpio_set_level(m_brc_pin, 1);
 
-    // 2. Configure UART2
     uart_config_t uart_config = {};
     uart_config.baud_rate = m_baud_rate;
     uart_config.data_bits = UART_DATA_8_BITS;
@@ -55,15 +51,13 @@ esp_err_t Roomba::init() {
     ESP_ERROR_CHECK(uart_param_config(m_uart_num, &uart_config));
     ESP_ERROR_CHECK(uart_set_pin(m_uart_num, m_tx_pin, m_rx_pin, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
     
-    // Allocate 1024-byte RX buffer, 0 TX buffer
     ESP_ERROR_CHECK(uart_driver_install(m_uart_num, 1024, 0, 0, NULL, 0));
 
     ESP_LOGI(TAG, "Roomba UART initialized on TX=%d, RX=%d, BRC=%d", m_tx_pin, m_rx_pin, m_brc_pin);
 
-    // Wake and start Open Interface
     wake();
     start();
-    fullMode();
+    safeMode();
 
     return ESP_OK;
 }

@@ -4,6 +4,7 @@
 .LSOverride
 .vscode
 .devcontainer
+main/secrets.hpp
 
 
 
