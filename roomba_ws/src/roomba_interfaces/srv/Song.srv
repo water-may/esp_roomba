@@ -1,0 +1,4 @@
+uint8 song_number
+uint8[] notes
+---
+bool success

@@ -1,0 +1,5 @@
+uint8 led_bits
+uint8 power_color
+uint8 power_intensity
+---
+bool success

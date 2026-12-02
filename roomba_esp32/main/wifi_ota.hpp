@@ -1,0 +1,133 @@
+#pragma once
+
+#include <cstring>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <freertos/event_groups.h>
+#include <esp_wifi.h>
+#include <esp_event.h>
+#include <nvs_flash.h>
+#include <esp_http_client.h>
+#include <esp_https_ota.h>
+#include <esp_ota_ops.h>
+#include <esp_log.h>
+
+namespace esp::updater {
+
+
+const char* TAG = "WIFI";
+
+void print_current_ip() {
+    esp_netif_t *netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+    if (netif) {
+        esp_netif_ip_info_t ip_info;
+        if (esp_netif_get_ip_info(netif, &ip_info) == ESP_OK) {
+            ESP_LOGI(TAG, "Current Station IP: " IPSTR, IP2STR(&ip_info.ip));
+            ESP_LOGI(TAG, "Subnet Mask:        " IPSTR, IP2STR(&ip_info.netmask));
+            ESP_LOGI(TAG, "Gateway:            " IPSTR, IP2STR(&ip_info.gw));
+        } else {
+            ESP_LOGW(TAG, "Failed to get IP info");
+        }
+    } else {
+        ESP_LOGW(TAG, "Station netif not found");
+    }
+}
+
+class OtaManager {
+public:
+    static void update_firmware(const char* ssid, const char* pass, const char* url) {
+        ESP_LOGI("OTA", "Initializing NVS Storage...");
+        esp_err_t ret = nvs_flash_init();
+        if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+            ESP_ERROR_CHECK(nvs_flash_erase());
+            ret = nvs_flash_init();
+        }
+        ESP_ERROR_CHECK(ret);
+
+        ESP_LOGI("OTA", "Connecting to Wi-Fi...");
+        ESP_ERROR_CHECK(esp_netif_init());
+        ESP_ERROR_CHECK(esp_event_loop_create_default());
+        esp_netif_create_default_wifi_sta();
+
+        wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+        ESP_ERROR_CHECK(esp_wifi_init(&cfg));
+
+        EventGroupHandle_t wifi_event_group = xEventGroupCreate();
+        esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP,
+            [](void* arg, esp_event_base_t, int32_t, void*) {
+                xEventGroupSetBits(static_cast<EventGroupHandle_t>(arg), BIT0);
+            }, wifi_event_group, nullptr);
+
+        wifi_config_t wifi_config = {};
+        strncpy(reinterpret_cast<char*>(wifi_config.sta.ssid), ssid, sizeof(wifi_config.sta.ssid) - 1);
+        strncpy(reinterpret_cast<char*>(wifi_config.sta.password), pass, sizeof(wifi_config.sta.password) - 1);
+
+        ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+        ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
+        ESP_ERROR_CHECK(esp_wifi_start());
+        esp_wifi_connect();
+
+        ESP_LOGI("OTA", "Waiting for IP...");
+        xEventGroupWaitBits(wifi_event_group, BIT0, pdFALSE, pdFALSE, portMAX_DELAY);
+        ESP_LOGI("OTA", "Connected! Checking for updates at %s", url);
+
+        esp_http_client_config_t http_config = {};
+        http_config.url = url;
+        http_config.keep_alive_enable = true;
+
+        esp_https_ota_config_t ota_config = {};
+        ota_config.http_config = &http_config;
+
+        esp_https_ota_handle_t https_ota_handle = nullptr;
+        esp_err_t err = esp_https_ota_begin(&ota_config, &https_ota_handle);
+        if (err != ESP_OK) {
+            ESP_LOGE("OTA", "Failed to connect to update server. Proceeding to boot.");
+            return;
+        }
+
+        esp_app_desc_t server_app_desc;
+        err = esp_https_ota_get_img_desc(https_ota_handle, &server_app_desc);
+        if (err != ESP_OK) {
+            ESP_LOGE("OTA", "Failed to read firmware header. Proceeding to boot.");
+            esp_https_ota_abort(https_ota_handle);
+            return;
+        }
+
+        esp_app_desc_t running_app_desc;
+        esp_ota_get_partition_description(esp_ota_get_running_partition(), &running_app_desc);
+
+        bool same_version = memcmp(server_app_desc.version, running_app_desc.version, sizeof(server_app_desc.version)) == 0;
+        bool same_date    = memcmp(server_app_desc.date, running_app_desc.date, sizeof(server_app_desc.date)) == 0;
+        bool same_time    = memcmp(server_app_desc.time, running_app_desc.time, sizeof(server_app_desc.time)) == 0;
+
+        if (same_version && same_date && same_time) {
+            ESP_LOGI("OTA", "Firmware is already up to date! Skipping download and starting robot.");
+            esp_https_ota_abort(https_ota_handle);
+            return; // Exit OTA cleanly, leaving Wi-Fi connected for the UDP stream!
+        }
+
+        ESP_LOGI("OTA", "New firmware detected! Downloading and installing...");
+        while (1) {
+            err = esp_https_ota_perform(https_ota_handle);
+            if (err != ESP_ERR_HTTPS_OTA_IN_PROGRESS) {
+                break;
+            }
+        }
+
+        if (esp_https_ota_is_complete_data_received(https_ota_handle) != true) {
+            ESP_LOGE("OTA", "Download interrupted. Proceeding to boot.");
+            esp_https_ota_abort(https_ota_handle);
+        } else {
+            err = esp_https_ota_finish(https_ota_handle);
+            if (err == ESP_OK) {
+                ESP_LOGI("OTA", "OTA Update Successful! Rebooting into new firmware...");
+                vTaskDelay(pdMS_TO_TICKS(1000));
+                esp_restart();
+            } else {
+                ESP_LOGE("OTA", "OTA Install failed.");
+            }
+        }
+    }
+};
+
+} // namespace esp::updater
