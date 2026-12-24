@@ -1,3 +1,10 @@
+"""Differential-drive odometry from Roomba encoder counts.
+
+Subscribes to /roomba/encoders (left, right counts from OI packets 43/44),
+unwraps the 16-bit counter rollover, integrates a diff-drive pose and
+publishes /odom plus the odom -> base_footprint TF on every encoder pair.
+"""
+
 import rclpy
 from rclpy.node import Node
 from std_msgs.msg import Int32MultiArray
@@ -8,10 +15,12 @@ import math
 
 
 class RoombaOdometryNode(Node):
+    """Integrates encoder ticks into /odom and broadcasts odom -> base_footprint."""
+
     def __init__(self):
         super().__init__('roomba_odometry_node')
 
-        # Physical Constants (Spec Page 5)[cite: 6]
+        # Physical Constants (Spec Page 5): wheelbase, wheel diameter, ticks per wheel revolution
         self.WHEELBASE_M      = 0.235
         self.WHEEL_DIAMETER_M = 0.072
         self.COUNTS_PER_REV   = 508.8
@@ -33,6 +42,7 @@ class RoombaOdometryNode(Node):
         self.get_logger().info("RoombaOdometryNode initialized.")
 
     def _on_encoders(self, msg: Int32MultiArray):
+        """Update the pose from a new (left, right) encoder pair and publish /odom + TF."""
         if len(msg.data) < 2:
             return
 
@@ -45,6 +55,7 @@ class RoombaOdometryNode(Node):
 
         if self.last_enc_l is not None and self.last_enc_r is not None:
             # Handle 16-bit unsigned encoder rollover (0 to 65535)
+            # (values > 32767 are interpreted as negative deltas)
             dl = (enc_l - self.last_enc_l) & 0xFFFF
             if dl > 32767: dl -= 65536
             dr = (enc_r - self.last_enc_r) & 0xFFFF
@@ -93,6 +104,7 @@ class RoombaOdometryNode(Node):
 
 
 def main(args=None):
+    """Spin the odometry node until interrupted."""
     rclpy.init(args=args)
     node = RoombaOdometryNode()
     try:

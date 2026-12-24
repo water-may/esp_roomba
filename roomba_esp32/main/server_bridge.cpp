@@ -8,6 +8,18 @@
 #include "freertos/task.h"
 #include "driver/uart.h"
 
+/**
+ * @file server_bridge.cpp
+ * @brief UDP <-> UART bridge, heartbeat and dead-man failsafe for the ESP32.
+ *
+ * Owns every socket on the device side:
+ *   8889 (RX, commands)  8890 (RX, heartbeat/log sink)
+ *   8888 (TX, LiDAR)     8891 (TX, Roomba telemetry)   8892 (TX, 1 Hz heartbeat)
+ *
+ * Five FreeRTOS tasks run for the lifetime of the firmware (see init()).
+ * The Roomba is stopped if no packet arrives from the host for 3 s.
+ */
+
 static const char* TAG = "BRIDGE";
 
 namespace esp::bridge {
@@ -23,16 +35,27 @@ static struct sockaddr_in s_heartbeat_addr = {};
 static esp::roomba::Roomba* s_vacuum = nullptr;
 static esp::lidar::LDS02RR* s_lidar  = nullptr;
 
+/* Timestamp (ms, tick-based) of the last packet received from the host, and the
+ * latched failsafe state. Only written by the listener tasks / failsafe task. */
 static volatile uint32_t s_last_server_ms = 0;
 static volatile bool     s_in_failsafe    = false;
 
+/** @brief Milliseconds since boot, derived from the FreeRTOS tick counter. */
 static inline uint32_t now_ms() {
     return (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
 }
+
+/** @brief Marks the host as alive; called for every packet on 8889 or 8890. */
 static inline void note_server_alive() {
     s_last_server_ms = now_ms();
 }
 
+/**
+ * @brief Forwards everything the Roomba sends on UART1 to the host as UDP telemetry.
+ *
+ * Reads with a 20 ms timeout so the task blocks cheaply when the Roomba is idle;
+ * each read becomes one datagram on @c telemetry_port (8891).
+ */
 // send everything you got from roomba to the ros node
 static void roomba_telemetry_task(void* pv) {
     uint8_t rx_buffer[256];
@@ -46,6 +69,18 @@ static void roomba_telemetry_task(void* pv) {
     }
 }
 
+/**
+ * @brief Receives commands on UDP 8889 and forwards them to the Roomba UART.
+ *
+ * Two ASCII control strings are intercepted before forwarding:
+ *   - "REBOOT"   (6 bytes) -> esp_restart() after 500 ms
+ *   - "SHUTDOWN" (8 bytes) -> stop LiDAR, Roomba powerDown(), deep sleep
+ * Anything else is written verbatim to UART1. Commands are dropped while the
+ * failsafe is latched (the Roomba is being held stopped).
+ *
+ * @note The socket is bound to the literal port 8889; the cmd_port argument of
+ *       init() is not used here.
+ */
 // listens command over udp and forwards to roomba
 static void command_listener_task(void* pv) {
     int sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_IP);
@@ -55,6 +90,7 @@ static void command_listener_task(void* pv) {
     addr.sin_addr.s_addr = htonl(INADDR_ANY);
     bind(sock, (struct sockaddr*)&addr, sizeof(addr));
 
+    /* 1 s receive timeout keeps the loop responsive without a busy wait. */
     struct timeval tv = {};
     tv.tv_sec  = 1;
     tv.tv_usec = 0;
@@ -92,6 +128,12 @@ static void command_listener_task(void* pv) {
 }
 
 
+/**
+ * @brief Listens on UDP 8890 purely to refresh the host-alive timestamp.
+ *
+ * The payload is ignored; any datagram (the host sends 0xFF every 200 ms) is
+ * treated as a heartbeat.
+ */
 static void heartbeat_listener_task(void* pv) {
     int sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_IP);
     struct sockaddr_in addr = {};
@@ -116,8 +158,14 @@ static void heartbeat_listener_task(void* pv) {
 }
 
 
+/**
+ * @brief Sends a 1 Hz liveness beacon (single byte 0xFE) to UDP 8892.
+ *
+ * The host uses the source address of these datagrams to learn/confirm the
+ * ESP32's IP.
+ */
 static void heartbeat_sender_task(void* pv) {
-    uint8_t hb = 0xFE;
+    uint8_t hb = 0xFE; // arbitrary non-zero marker byte; not a protocol field
     ESP_LOGI(TAG, "Heartbeat sender to UDP 8892 @ 1 Hz");
     while (true) {
         sendto(s_heartbeat_sock, &hb, 1, 0,
@@ -127,7 +175,17 @@ static void heartbeat_sender_task(void* pv) {
 }
 
 
+/**
+ * @brief Dead-man switch: stops the Roomba if the host goes silent for 3 s.
+ *
+ * Polls every 200 ms. When the silence exceeds TIMEOUT_MS the Roomba is
+ * commanded to a stop (Drive Direct 0,0) and commands are ignored until the
+ * next packet arrives; on recovery the OI is re-initialised with wake(),
+ * start() and safeMode(). The 50 ms delay between stop and latching gives the
+ * UART write time to flush.
+ */
 static void failsafe_task(void* pv) {
+    /* 3000 ms without any packet on 8889/8890 = host gone. */
     const uint32_t TIMEOUT_MS = 3000;
     while (true) {
         uint32_t since = now_ms() - s_last_server_ms;
@@ -137,8 +195,6 @@ static void failsafe_task(void* pv) {
             if (s_vacuum) {
                 s_vacuum->stop();
                 vTaskDelay(pdMS_TO_TICKS(50));
-                // s_vacuum->dock();
-                // s_vacuum->powerDown();
             }
             s_in_failsafe = true;
         }
@@ -146,8 +202,8 @@ static void failsafe_task(void* pv) {
             ESP_LOGI(TAG, "RECOVERY: server back — waking Roomba");
             if (s_vacuum) {
                 s_vacuum->wake();       // BRC pulse
-                s_vacuum->start();      // [128]
-                s_vacuum->fullMode();   // [132]
+                s_vacuum->start();      
+                s_vacuum->safeMode();   
             }
             s_in_failsafe = false;
         }
@@ -156,6 +212,14 @@ static void failsafe_task(void* pv) {
     }
 }
 
+/**
+ * @brief Initialises UDP sockets and starts the five bridge tasks.
+ *
+ * Allocates three unconnected send sockets (LiDAR 8888, telemetry 8891,
+ * heartbeat 8892) and records @p vacuum / @p lidar for the failsafe and
+ * SHUTDOWN paths. The host-alive timestamp is seeded to now(), giving a
+ * 3 s grace window before the failsafe can fire.
+ */
 void init(const char* server_ip,
           uint16_t lidar_port,
           uint16_t cmd_port,
@@ -166,7 +230,7 @@ void init(const char* server_ip,
     s_vacuum = vacuum;
     s_lidar  = lidar;
 
-    s_last_server_ms = now_ms();   // grace window at boot
+    s_last_server_ms = now_ms();   
 
     s_lidar_sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_IP);
     s_lidar_addr.sin_family      = AF_INET;
@@ -190,6 +254,7 @@ void init(const char* server_ip,
     xTaskCreate(failsafe_task,           "failsafe",      4096, nullptr, 2, nullptr);
 }
 
+/** @brief LiDAR scan callback: one 1088-byte LidarScan struct per UDP datagram. */
 void udp_ros_publisher(const esp::lidar::LDS02RR::LidarScan& scan) {
     if (s_lidar_sock < 0) return;
     sendto(s_lidar_sock, &scan, sizeof(esp::lidar::LDS02RR::LidarScan), 0,

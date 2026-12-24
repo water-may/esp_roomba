@@ -4,11 +4,22 @@
 #include <cstring>
 #include <cmath>
 
+/**
+ * @file lds02rr.cpp
+ * @brief LDS-02RR frame parser and PWM motor control.
+ *
+ * Frame format (47 bytes): 0x54 0x2C | 2 bytes | start angle (0.01 deg, LE)
+ * | 12 x (dist uint16 LE mm, quality uint8) | end angle (0.01 deg, LE) | 3 bytes.
+ */
+
 static const char *TAG = "LDS02RR";
 
 namespace esp::lidar {
 
+/* 10 kHz carrier: comfortably above the audible band so the motor drive does
+ * not whine, and still fine for the LiDAR's PWM speed input. */
 constexpr uint32_t PWM_FREQ = 10000;
+/* 11-bit resolution = 2048 steps, so a 0.65 duty maps to ~1331 counts. */
 constexpr ledc_timer_bit_t PWM_RES = LEDC_TIMER_11_BIT;
 
 LDS02RR::LDS02RR() : LDS02RR(Config{}) {}
@@ -25,6 +36,7 @@ void LDS02RR::setScanCallback(ScanCallback callback) {
 }
 
 void LDS02RR::initPwm() {
+    /* LEDC low-speed timer 0 / channel 0 drive the motor speed pin. */
     ledc_timer_config_t timer_cfg = {};
     timer_cfg.speed_mode       = LEDC_LOW_SPEED_MODE;
     timer_cfg.duty_resolution  = PWM_RES;
@@ -52,6 +64,7 @@ void LDS02RR::initUart() {
     uart_cfg.flow_ctrl  = UART_HW_FLOWCTRL_DISABLE;
     uart_cfg.source_clk = UART_SCLK_DEFAULT;
 
+    /* Note: driver install happens before param_config (reverse of the usual order). */
     ESP_ERROR_CHECK(uart_driver_install(config_.uart_port, 2048, 0, 20, &uart_queue_, 0));
     ESP_ERROR_CHECK(uart_param_config(config_.uart_port, &uart_cfg));
     ESP_ERROR_CHECK(uart_set_pin(config_.uart_port, config_.tx_pin, config_.rx_pin,
@@ -76,8 +89,12 @@ esp_err_t LDS02RR::start() {
     if (is_running_) return ESP_OK;
     initHardware();
     is_running_ = true;
+    /* 0.65 duty (from Config) is the tuned value that spins the LDS-02RR at a
+     * steady scan rate; it can be changed at runtime via setMotorSpeed(). */
     setMotorSpeed(config_.default_duty);
 
+    /* Parser runs on core 1 at the highest application priority minus one: the
+     * UART stream is continuous and must not be starved by the network tasks. */
     BaseType_t ret = xTaskCreatePinnedToCore(
         taskTrampoline, "lds02rr_reader", 4096, this, configMAX_PRIORITIES - 2, &task_handle_, 1
     );
@@ -126,10 +143,11 @@ void LDS02RR::processDataChunk(const uint8_t* data, size_t len) {
         uint8_t b = data[i];
 
         if (frame_index_ == 0) {
+            /* Sync byte 1 of 2: 0x54 0x2C marks the start of a 47-byte frame. */
             if (b == 0x54) frame_buf_[frame_index_++] = b;
         } else if (frame_index_ == 1) {
             if (b == 0x2C) frame_buf_[frame_index_++] = b;
-            else frame_index_ = (b == 0x54) ? 1 : 0;
+            else frame_index_ = (b == 0x54) ? 1 : 0; // re-arm if 0x54 repeats
         } else {
             frame_buf_[frame_index_++] = b;
             if (frame_index_ >= FRAME_SIZE) {
@@ -141,6 +159,7 @@ void LDS02RR::processDataChunk(const uint8_t* data, size_t len) {
 }
 
 void LDS02RR::parseFrame() {
+    /* Angles are uint16 LE in units of 0.01 degree (max 36000 = 360.00 deg). */
     uint16_t start_angle_raw = frame_buf_[4]  | (frame_buf_[5]  << 8);
     uint16_t end_angle_raw   = frame_buf_[42] | (frame_buf_[43] << 8);
 
@@ -150,7 +169,7 @@ void LDS02RR::parseFrame() {
     float start_angle = start_angle_raw / 100.0f;
     float end_angle   = end_angle_raw   / 100.0f;
 
-    // Per-point angular step within this frame
+    // Per-point angular step within this frame: 12 points -> 11 intervals
     float diff = end_angle - start_angle;
     if (diff < 0.0f) diff += 360.0f;
     float step = diff / 11.0f;
@@ -163,6 +182,10 @@ void LDS02RR::parseFrame() {
         uint8_t  quality = frame_buf_[offset + 2];
 
         float angle = 360.0f - (start_angle + step * i);
+        /* Angle inversion: the LDS-02RR reports angles in the opposite rotational
+         * sense to the ROS convention used downstream, so they are mirrored here
+         * (theta -> 360 - theta). The host partially compensates with a 180-index
+         * array rotation in udp_bridge.py::_publish_lidar(); change both together. */
         while (angle >= 360.0f) angle -= 360.0f;
         while (angle <  0.0f)  angle += 360.0f;
 
@@ -177,6 +200,7 @@ void LDS02RR::parseFrame() {
     // Two independent conditions, either fires a dispatch:
     //   1. The frame itself wraps (end < start)
     //   2. We missed the wrap frame — last end was near top, this start is near bottom
+    // (270/90 deg thresholds leave a wide margin on either side of the seam.)
     bool wrapped_this_frame = (end_angle < start_angle);
     bool wrapped_since_last = (last_end_angle_ > 270.0f) && (start_angle < 90.0f);
 

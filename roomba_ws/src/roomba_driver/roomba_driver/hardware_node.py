@@ -1,3 +1,14 @@
+"""Roomba OI hardware node: protocol logic on top of the UDP bridge.
+
+Translates ROS 2 commands into Open Interface opcodes shipped via
+/roomba/send_oi, and decodes the raw 6-byte Query List replies arriving on
+/roomba/raw_reply into /roomba/bumper and /roomba/encoders.
+
+  - /cmd_vel (Twist) -> Drive Direct (145) at 10 Hz with a 0.5 s dead-man
+  - Query List (149) of packets 7, 43, 44, 35 at 5 Hz
+  - 18 services for OI lifecycle, drive, motors, LEDs, songs and raw bytes
+"""
+
 import rclpy
 from rclpy.node import Node
 from std_srvs.srv import Trigger
@@ -34,16 +45,22 @@ OP_STOP        = 173
 
 
 class RoombaHardwareNode(Node):
+    """Translates high-level ROS 2 requests into Roomba OI opcodes.
+
+    All traffic leaves through the /roomba/send_oi service (UDP 8889) and
+    arrives on /roomba/raw_reply (UDP 8891). Owns no sockets directly.
+    """
     # =========================================================================
     # MODULAR SENSOR REGISTRY: Add or remove encoder packets easily
     # =========================================================================
     SENSOR_REGISTRY = {
         7:  {"size": 1, "fmt": ">B", "name": "bumps"},
-        43: {"size": 2, "fmt": ">H", "name": "enc_l"},  # Left encoder counts[cite: 30]
-        44: {"size": 2, "fmt": ">H", "name": "enc_r"},  # Right encoder counts[cite: 30]
+        43: {"size": 2, "fmt": ">H", "name": "enc_l"},  # Left encoder counts (packet 43), 2 bytes unsigned
+        44: {"size": 2, "fmt": ">H", "name": "enc_r"},  # Right encoder counts (packet 44), 2 bytes unsigned
         35: {"size": 1, "fmt": ">B", "name": "oi_mode"},
     }
     
+    # Query List order (packet ids) and total reply size: 1 + 2 + 2 + 1 bytes.
     QUERY_PACKETS = [7, 43, 44, 35]
     QUERY_REPLY_BYTES = 1 + 2 + 2 + 1  # 6 bytes total
 
@@ -114,6 +131,7 @@ class RoombaHardwareNode(Node):
         self.get_logger().info("RoombaHardwareNode ready")
 
     def _auto_init_oi(self):
+        """0.3 s timer: send START (128), then FULL (132) on the next tick."""
         if self._init_step == 0:
             self._call(bytes([OP_START]))
             self._init_step = 1
@@ -124,18 +142,21 @@ class RoombaHardwareNode(Node):
             self._init_timer.cancel()
 
     def _call(self, payload: bytes):
+        """Send raw bytes to the ESP32 via the /roomba/send_oi service (async)."""
         req = SendOI.Request()
         req.data = list(payload)
         self.send_oi.call_async(req)
         return True
 
     def _trigger(self, payload: bytes, response: Trigger.Response):
+        """Helper for Trigger services: send payload and fill in the response."""
         self._call(payload)
         response.success = True
         response.message = f"sent {list(payload)}"
         return response
 
     def _on_cmd_vel(self, msg: Twist):
+        """Convert Twist (m/s, rad/s) into per-wheel mm/s targets, clamped to +/-500."""
         v_mm_s = msg.linear.x * 1000.0
         w      = msg.angular.z
         vr = int(v_mm_s + w * self.wheelbase_mm / 2.0)
@@ -145,6 +166,7 @@ class RoombaHardwareNode(Node):
         self.last_cmd_stamp = self.get_clock().now()
 
     def _send_drive(self):
+        """10 Hz timer: emit Drive Direct (145); zero the wheels after 0.5 s without /cmd_vel."""
         if not self._oi_ready or self.last_cmd_stamp is None:
             return
         since = (self.get_clock().now() - self.last_cmd_stamp).nanoseconds / 1e9
@@ -161,6 +183,7 @@ class RoombaHardwareNode(Node):
         self._call(pkt)
 
     def _send_query(self):
+        """5 Hz timer: request packets 7, 43, 44, 35 once the reply buffer is drained."""
         if not self._oi_ready:
             return
         now = self.get_clock().now()
@@ -172,6 +195,7 @@ class RoombaHardwareNode(Node):
             self._call(pkt)
 
     def _on_raw(self, msg: UInt8MultiArray):
+        """Append incoming bytes and consume 6-byte query replies in order."""
         self.last_rx_time = self.get_clock().now()
         self.rx_buffer.extend(bytes(msg.data))
 
@@ -186,6 +210,7 @@ class RoombaHardwareNode(Node):
             self._parse_reply(chunk)
 
     def _parse_reply(self, data: bytes):
+        """Decode one 6-byte reply: bumps (1B), enc_l (2B), enc_r (2B), oi_mode (1B)."""
         bump_byte, enc_l, enc_r, oi_mode = struct.unpack('>BHHB', data)
         self.oi_mode = oi_mode
 
@@ -215,6 +240,7 @@ class RoombaHardwareNode(Node):
     def _dock(self, req, res):       return self._trigger(bytes([OP_DOCK]), res)
 
     def _drive(self, req, res):
+        """Service: OI Drive (137) with the requested velocity and radius."""
         vel = max(min(int(req.velocity_mm_s), 500), -500)
         rad = max(min(int(req.radius_mm), 32767), -32768)
         self._call(struct.pack('>Bhh', OP_DRIVE, vel, rad))
@@ -222,6 +248,7 @@ class RoombaHardwareNode(Node):
         return res
 
     def _drive_direct(self, req, res):
+        """Service: OI Drive Direct (145); also updates the /cmd_vel dead-man state."""
         vr = max(min(int(req.right_mm_s), 500), -500)
         vl = max(min(int(req.left_mm_s), 500), -500)
         self.target_v_r = vr
@@ -233,17 +260,20 @@ class RoombaHardwareNode(Node):
         return res
 
     def _motors(self, req, res):
+        """Service: OI Motors (138); bit0 side brush, bit1 vacuum, bit2 main brush."""
         bits = (1 if req.side_brush else 0) | ((1 if req.vacuum else 0) << 1) | ((1 if req.main_brush else 0) << 2)
         self._call(bytes([OP_MOTORS, bits]))
         res.success = True
         return res
 
     def _leds(self, req, res):
+        """Service: OI LEDs (139) with led bits, power colour and intensity."""
         self._call(bytes([OP_LEDS, req.led_bits, req.power_color, req.power_intensity]))
         res.success = True
         return res
 
     def _song(self, req, res):
+        """Service: OI Song (140). notes = [freq, duration] pairs, max 16 notes."""
         if len(req.notes) % 2 != 0 or len(req.notes) < 2 or len(req.notes) // 2 > 16:
             res.success = False
             return res
@@ -257,16 +287,19 @@ class RoombaHardwareNode(Node):
         return res
 
     def _play_song(self, req, res):
+        """Service: OI Play (141) for the most recently programmed song number."""
         self._call(bytes([OP_PLAY, self._current_song]))
         res.success = True
         return res
 
     def _set_datetime(self, req, res):
+        """Service: OI Set Day/Time (168) with day, hour, minute."""
         self._call(bytes([OP_SET_TIME, req.day, req.hour, req.minute]))
         res.success = True
         return res
 
     def _send_raw(self, req, res):
+        """Service: forward arbitrary OI bytes unchanged."""
         self._call(bytes(req.data))
         res.success = True
         res.message = "sent"
@@ -274,6 +307,7 @@ class RoombaHardwareNode(Node):
 
 
 def main(args=None):
+    """Spin the hardware node until interrupted."""
     rclpy.init(args=args)
     node = RoombaHardwareNode()
     try:

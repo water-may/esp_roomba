@@ -3,6 +3,11 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
+/**
+ * @file roomba.cpp
+ * @brief Roomba Open Interface command implementation (UART + BRC).
+ */
+
 static const char *TAG = "ROOMBA";
 
 
@@ -10,6 +15,7 @@ static const char *TAG = "ROOMBA";
 namespace esp::roomba {
 
 
+/** @brief Roomba Open Interface opcodes used by this driver (decimal, per OI spec). */
 namespace OpCode {
     constexpr uint8_t START         = 128;
     constexpr uint8_t CONTROL       = 130;
@@ -29,6 +35,9 @@ Roomba::Roomba(uart_port_t uart_num, gpio_num_t tx_pin, gpio_num_t rx_pin, gpio_
     : m_uart_num(uart_num), m_tx_pin(tx_pin), m_rx_pin(rx_pin), m_brc_pin(brc_pin), m_baud_rate(baud_rate) {}
 
 esp_err_t Roomba::init() {
+    /* BRC is an open-drain output with the internal pull-up enabled: driving 0
+     * pulls the line low (button pressed), releasing it lets the pull-up take
+     * it high. Idle state is high. */
     gpio_config_t io_conf = {};
     io_conf.intr_type = GPIO_INTR_DISABLE;
     io_conf.mode = GPIO_MODE_OUTPUT_OD;
@@ -51,6 +60,7 @@ esp_err_t Roomba::init() {
     ESP_ERROR_CHECK(uart_param_config(m_uart_num, &uart_config));
     ESP_ERROR_CHECK(uart_set_pin(m_uart_num, m_tx_pin, m_rx_pin, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
     
+    /* RX-only ring buffer of 1024 bytes; no TX buffer, no event queue. */
     ESP_ERROR_CHECK(uart_driver_install(m_uart_num, 1024, 0, 0, NULL, 0));
 
     ESP_LOGI(TAG, "Roomba UART initialized on TX=%d, RX=%d, BRC=%d", m_tx_pin, m_rx_pin, m_brc_pin);
@@ -65,11 +75,12 @@ esp_err_t Roomba::init() {
 void Roomba::wake() {
     ESP_LOGI(TAG, "Pulsing BRC pin to wake up Roomba...");
     // Pull BRC LOW for 500ms to simulate a button press / wake trigger
+    /* 500 ms low = a human-length button press; shorter pulses can be ignored. */
     gpio_set_level(m_brc_pin, 0);
     vTaskDelay(pdMS_TO_TICKS(500));
     // Let BRC float HIGH via internal pull-up
     gpio_set_level(m_brc_pin, 1);
-    // Give Roomba CPU time to boot
+    // Give Roomba CPU time to boot (200 ms before the first OI command)
     vTaskDelay(pdMS_TO_TICKS(200));
 }
 
@@ -142,6 +153,7 @@ void Roomba::stop() {
 }
 
 void Roomba::setMotors(bool main_brush, bool side_brush, bool vacuum) {
+    /* OI Motors bitmask: bit0 side brush, bit1 vacuum, bit2 main brush. */
     uint8_t bits = 0;
     if (side_brush) bits |= (1 << 0);
     if (vacuum)     bits |= (1 << 1);

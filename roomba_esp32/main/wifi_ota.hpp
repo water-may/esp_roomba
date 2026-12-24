@@ -12,11 +12,25 @@
 #include <esp_ota_ops.h>
 #include <esp_log.h>
 
+/**
+ * @file wifi_ota.hpp
+ * @brief Wi-Fi station bring-up and boot-time OTA check.
+ *
+ * OTA runs synchronously from app_main() before any robot hardware is touched
+ * and leaves the Wi-Fi station associated so the UDP bridge can use it.
+ */
+
 namespace esp::updater {
 
 
 const char* TAG = "WIFI";
 
+/**
+ * @brief Logs the station interface's current IP, netmask and gateway.
+ *
+ * Reads the WIFI_STA_DEF netif; logs a warning if it is missing or has no
+ * address yet. Safe to call before or after association.
+ */
 void print_current_ip() {
     esp_netif_t *netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
     if (netif) {
@@ -35,6 +49,19 @@ void print_current_ip() {
 
 class OtaManager {
 public:
+    /**
+     * @brief Initialises NVS + Wi-Fi STA, then checks @p url for a newer image.
+     *
+     * Compares the image descriptor (version, date, time) served at @p url with
+     * the running partition. Identical or unreachable -> returns and the caller
+     * continues booting. Different -> downloads, finishes the OTA and restarts.
+     *
+     * @param ssid Wi-Fi SSID (copied into wifi_config_t, truncated if too long).
+     * @param pass Wi-Fi password (copied into wifi_config_t, truncated if too long).
+     * @param url  Full URL of the .bin image (plain HTTP allowed by sdkconfig).
+     *
+     * @note Blocks forever waiting for an IP if the network never associates.
+     */
     static void update_firmware(const char* ssid, const char* pass, const char* url) {
         ESP_LOGI("OTA", "Initializing NVS Storage...");
         esp_err_t ret = nvs_flash_init();
@@ -53,6 +80,7 @@ public:
         ESP_ERROR_CHECK(esp_wifi_init(&cfg));
 
         EventGroupHandle_t wifi_event_group = xEventGroupCreate();
+        /* Single event-group bit (BIT0) set when the station receives its IP. */
         esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP,
             [](void* arg, esp_event_base_t, int32_t, void*) {
                 xEventGroupSetBits(static_cast<EventGroupHandle_t>(arg), BIT0);
@@ -68,6 +96,7 @@ public:
         esp_wifi_connect();
 
         ESP_LOGI("OTA", "Waiting for IP...");
+        /* portMAX_DELAY = no timeout: a Wi-Fi failure blocks the whole boot here. */
         xEventGroupWaitBits(wifi_event_group, BIT0, pdFALSE, pdFALSE, portMAX_DELAY);
         ESP_LOGI("OTA", "Connected! Checking for updates at %s", url);
 
@@ -81,6 +110,7 @@ public:
         esp_https_ota_handle_t https_ota_handle = nullptr;
         esp_err_t err = esp_https_ota_begin(&ota_config, &https_ota_handle);
         if (err != ESP_OK) {
+            /* Non-fatal: keep the old image and boot normally. */
             ESP_LOGE("OTA", "Failed to connect to update server. Proceeding to boot.");
             return;
         }
@@ -96,6 +126,7 @@ public:
         esp_app_desc_t running_app_desc;
         esp_ota_get_partition_description(esp_ota_get_running_partition(), &running_app_desc);
 
+        /* Same-build detector: version + build date + build time must all match. */
         bool same_version = memcmp(server_app_desc.version, running_app_desc.version, sizeof(server_app_desc.version)) == 0;
         bool same_date    = memcmp(server_app_desc.date, running_app_desc.date, sizeof(server_app_desc.date)) == 0;
         bool same_time    = memcmp(server_app_desc.time, running_app_desc.time, sizeof(server_app_desc.time)) == 0;
@@ -107,6 +138,7 @@ public:
         }
 
         ESP_LOGI("OTA", "New firmware detected! Downloading and installing...");
+        /* esp_https_ota_perform() returns ESP_ERR_HTTPS_OTA_IN_PROGRESS while streaming. */
         while (1) {
             err = esp_https_ota_perform(https_ota_handle);
             if (err != ESP_ERR_HTTPS_OTA_IN_PROGRESS) {
@@ -121,7 +153,7 @@ public:
             err = esp_https_ota_finish(https_ota_handle);
             if (err == ESP_OK) {
                 ESP_LOGI("OTA", "OTA Update Successful! Rebooting into new firmware...");
-                vTaskDelay(pdMS_TO_TICKS(1000));
+                vTaskDelay(pdMS_TO_TICKS(1000)); // let the log line flush before reset
                 esp_restart();
             } else {
                 ESP_LOGE("OTA", "OTA Install failed.");

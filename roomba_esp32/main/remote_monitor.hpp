@@ -6,14 +6,33 @@
 #include <cstdio>
 #include <cstring>
 
+/**
+ * @file remote_monitor.hpp
+ * @brief Mirrors ESP_LOG output to a UDP socket for remote debugging.
+ */
+
 namespace esp::monitor {
 
+/**
+ * @brief Replaces the default ESP-IDF log writer with one that also sends each
+ *        formatted log line as a UDP datagram to a fixed host/port.
+ *
+ * The destination is fixed at init() time; datagrams are fire-and-forget
+ * (no ACK, no retry) and truncated to a 255-byte payload.
+ */
 class RemoteMonitor {
 private:
     static inline int udp_sock = -1;
     static inline struct sockaddr_in dest_addr = {};
     static inline vprintf_like_t default_vprintf = nullptr;
 
+    /**
+     * @brief vprintf hook: forwards to the previous logger, then ships the line over UDP.
+     *
+     * @param fmt  printf-style format string.
+     * @param args Argument list.
+     * @return Number of characters written by the original logger.
+     */
     static int udp_log_vprintf(const char *fmt, va_list args) {
         int len = 0;
         if (default_vprintf) {
@@ -21,7 +40,7 @@ private:
         }
 
         if (udp_sock >= 0) {
-            char log_buffer[256];
+            char log_buffer[256]; // fixed stack buffer: long lines are clipped, never split
             int res = vsnprintf(log_buffer, sizeof(log_buffer), fmt, args);
             if (res > 0) {
                 int send_len = (res < sizeof(log_buffer)) ? res : sizeof(log_buffer) - 1;
@@ -32,6 +51,14 @@ private:
     }
 
 public:
+    /**
+     * @brief Creates the UDP socket and installs the log hook.
+     *
+     * @param target_ip IPv4 address of the log listener (dotted quad).
+     * @param port      UDP destination port.
+     *
+     * Call once, after Wi-Fi has an IP, before other subsystems log.
+     */
     static void init(const char* target_ip, uint16_t port) {
         udp_sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_IP);
         dest_addr.sin_family = AF_INET;

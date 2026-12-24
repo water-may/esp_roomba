@@ -1,3 +1,15 @@
+"""UDP transport bridge between ROS 2 and the ESP32 firmware.
+
+Pure transport node: no OI protocol logic lives here.
+  - publishes /scan (sensor_msgs/LaserScan) from LiDAR datagrams on UDP 8888
+  - publishes /roomba/raw_reply (std_msgs/UInt8MultiArray) from Roomba UART
+    telemetry on UDP 8891
+  - provides /roomba/send_oi (roomba_interfaces/SendOI) which sends raw bytes
+    to the ESP32 on UDP 8889
+  - sends a heartbeat byte to UDP 8890 every 200 ms and listens for the ESP32's
+    1 Hz heartbeat on UDP 8892
+"""
+
 import rclpy
 from rclpy.node import Node
 from sensor_msgs.msg import LaserScan
@@ -71,6 +83,7 @@ class RoombaUdpBridge(Node):
 
     # --------------------------------------------------------------
     def publish_static_base_link(self):
+        """Broadcast the identity static transform base_footprint -> base_link."""
         t = TransformStamped()
         t.header.stamp    = self.get_clock().now().to_msg()
         t.header.frame_id = 'base_footprint'
@@ -79,13 +92,8 @@ class RoombaUdpBridge(Node):
         self.static_tf.sendTransform(t)
 
     # --------------------------------------------------------------
-    # def send_heartbeat(self):
-    #     try:
-    #         self.cmd_sock.sendto(b'\xff', (self.esp_ip, self.hb_out_port))
-    #     except Exception:
-    #         pass
-
     def handle_send_oi(self, request, response):
+        """Service handler for /roomba/send_oi: forward raw OI bytes over UDP 8889."""
         try:
             self.cmd_sock.sendto(bytes(request.data), (self.esp_ip, self.cmd_port))
             response.success = True
@@ -97,18 +105,24 @@ class RoombaUdpBridge(Node):
 
     # --------------------------------------------------------------
     def poll_sockets(self):
+        """Drain all three inbound sockets (10 Hz timer)."""
         self._drain_lidar()
         self._drain_telemetry()
         self._drain_hb()
 
 
     def send_heartbeat(self):
+        """Send the 0xFF keep-alive byte the ESP32 expects on UDP 8890."""
         try:
             self.cmd_sock.sendto(b'\xff', (self.esp_ip, self.hb_out_port))
         except Exception as e:
             self.get_logger().warn(f"Heartbeat send failed to {self.esp_ip}: {e}", throttle_duration_sec=2.0)
 
     def _drain_lidar(self):
+        """Drain UDP 8888, keep only complete 1088-byte scans, publish the newest.
+
+        Also adopts the sender address into self.esp_ip when it changes.
+        """
         latest = None
         while True:
             try:
@@ -125,6 +139,7 @@ class RoombaUdpBridge(Node):
             self._publish_lidar(latest)
 
     def _drain_hb(self):
+        """Drain UDP 8892 (ESP32 heartbeat); payload is unused, sender IP is adopted."""
         while True:
             try:
                 _, addr = self.hb_in_sock.recvfrom(16)
@@ -135,6 +150,7 @@ class RoombaUdpBridge(Node):
                 break
 
     def _drain_telemetry(self):
+        """Drain UDP 8891 and republish each datagram as /roomba/raw_reply."""
         while True:
             try:
                 d, _ = self.telemetry_sock.recvfrom(2048)
@@ -145,15 +161,15 @@ class RoombaUdpBridge(Node):
                 msg.data = list(d)
                 self.raw_pub.publish(msg)
 
-    # def _drain_hb(self):
-    #     while True:
-    #         try:
-    #             self.hb_in_sock.recvfrom(16)
-    #         except BlockingIOError:
-    #             break
-
     # --------------------------------------------------------------
     def _publish_lidar(self, data):
+        """Convert one 1088-byte LidarScan struct into a LaserScan and publish /scan.
+
+        Wire layout (little-endian): 360 x uint16 mm, 360 x uint8 quality,
+        uint64 timestamp_us. Both 360-entry arrays are rotated by 180 indices to
+        compensate for the angle mirroring done on the ESP32 (see lds02rr.cpp);
+        if the scan appears rotated, change the rotation here together with it.
+        """
         fields = struct.unpack('<360H360BQ', data)
         ranges_mm = fields[0:360]
         quality   = fields[360:720]
@@ -174,6 +190,7 @@ class RoombaUdpBridge(Node):
         self.scan_pub.publish(msg)
 
 def main(args=None):
+    """Run the bridge node; on shutdown send Drive Direct 0,0 as a safety stop."""
     rclpy.init(args=args)
     node = RoombaUdpBridge()
     try:
