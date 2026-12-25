@@ -33,7 +33,7 @@ kServerIp = "192.168.1.100";
 kOtaUrl   = "http://192.168.1.100:7777/roomba.bin";
 ```
 
-Note: `main.cpp` passes the literal `"192.168.178.62"` to `esp::bridge::init()` instead of `secrets::kServerIp`, so the UDP destination must currently be edited in both places.
+Note: `main.cpp` passes `secrets::kServerIp` to `esp::bridge::init()`, so the UDP destination and the log/OTA target come from the same `secrets.hpp` value.
 
 ## 2. Firmware: build and flash
 
@@ -63,7 +63,7 @@ Build output goes to `roomba_esp32/build/` (ignored). `idf.py` needs `IDF_PATH` 
 
 The firmware performs an OTA check **before** starting the robot, on every boot:
 
-1. `OtaManager::update_firmware()` connects to Wi-Fi, then does `esp_https_ota_begin()` on `secrets::kOtaUrl` (plain HTTP is allowed by the sdkconfig flags above).
+1. `OtaManager::update_firmware()` connects to Wi-Fi and waits up to 15 s (`WIFI_CONNECT_TIMEOUT_MS`) for an IP; on timeout it logs an error and returns so the robot still boots. Once associated it does `esp_https_ota_begin()` on `secrets::kOtaUrl` (plain HTTP is allowed by the sdkconfig flags above).
 2. It reads the server image header with `esp_https_ota_get_img_desc()` and compares `version`, `date` and `time` against the running partition (`esp_ota_get_partition_description`).
 3. Identical -> `esp_https_ota_abort()` and continue booting with Wi-Fi still associated.
 4. Different -> download via `esp_https_ota_perform()` in a loop until not `ESP_ERR_HTTPS_OTA_IN_PROGRESS`, then `esp_https_ota_finish()` and `esp_restart()` after 1 s.
@@ -108,7 +108,7 @@ ros2 launch roomba_driver bringup.launch.py
 
 `bringup.launch.py` starts:
 
-- static TF `odom -> base_footprint`, `base_footprint -> base_link`, `base_link -> laser_frame` (x=0.1, z=0.08)
+- static TF `base_footprint -> base_link`, `base_link -> laser_frame` (x=0.1, z=0.08); `odom -> base_footprint` comes from `odometry_node`
 - `roomba_driver/udp_bridge`
 - `roomba_driver/hardware_node`
 - `roomba_driver/odometry_node`

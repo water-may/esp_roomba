@@ -1,21 +1,23 @@
 """UDP transport bridge between ROS 2 and the ESP32 firmware.
 
 Pure transport node: no OI protocol logic lives here.
-  - publishes /scan (sensor_msgs/LaserScan) from LiDAR datagrams on UDP 8888
+  - publishes /scan (sensor_msgs/LaserScan) from LiDAR datagrams on UDP 8888,
+    stamped with the scan_frame parameter (default 'laser_frame').
   - publishes /roomba/raw_reply (std_msgs/UInt8MultiArray) from Roomba UART
     telemetry on UDP 8891
   - provides /roomba/send_oi (roomba_interfaces/SendOI) which sends raw bytes
     to the ESP32 on UDP 8889
   - sends a heartbeat byte to UDP 8890 every 200 ms and listens for the ESP32's
     1 Hz heartbeat on UDP 8892
+
+Static TF is published by bringup.launch.py; odom -> base_footprint comes from
+odometry_node. This node publishes no TF.
 """
 
 import rclpy
 from rclpy.node import Node
 from sensor_msgs.msg import LaserScan
 from std_msgs.msg import UInt8MultiArray
-from geometry_msgs.msg import TransformStamped
-from tf2_ros import StaticTransformBroadcaster
 from roomba_interfaces.srv import SendOI
 import socket
 import struct
@@ -30,6 +32,9 @@ class RoombaUdpBridge(Node):
       /roomba/raw_reply    (UInt8MultiArray)  raw bytes from the Roomba UART
     Provides:
       /roomba/send_oi      (SendOI)      raw bytes out to the Roomba UART
+    Parameters:
+      esp_ip      (str)  ESP32 address
+      scan_frame  (str)  frame_id used for /scan (default 'laser_frame')
     """
 
     LIDAR_FRAME_BYTES = 1088
@@ -38,8 +43,10 @@ class RoombaUdpBridge(Node):
         super().__init__('udp_bridge')
 
         self.declare_parameter('esp_ip', '192.168.178.71')
+        self.declare_parameter('scan_frame', 'laser_frame')
         
         self.esp_ip = self.get_parameter('esp_ip').value
+        self.scan_frame = self.get_parameter('scan_frame').value
 
         # Ports
         self.lidar_port     = 8888
@@ -51,10 +58,6 @@ class RoombaUdpBridge(Node):
         # Publishers
         self.scan_pub = self.create_publisher(LaserScan, '/scan', 10)
         self.raw_pub  = self.create_publisher(UInt8MultiArray, '/roomba/raw_reply', 50)
-
-        # TF: static only. odom -> base_footprint is published by the driver.
-        self.static_tf = StaticTransformBroadcaster(self)
-        self.publish_static_base_link()
 
         # Service: raw OI bytes out
         self.create_service(SendOI, '/roomba/send_oi', self.handle_send_oi)
@@ -80,16 +83,6 @@ class RoombaUdpBridge(Node):
         self.send_heartbeat()
 
         self.get_logger().info(f"udp_bridge up (esp={self.esp_ip})")
-
-    # --------------------------------------------------------------
-    def publish_static_base_link(self):
-        """Broadcast the identity static transform base_footprint -> base_link."""
-        t = TransformStamped()
-        t.header.stamp    = self.get_clock().now().to_msg()
-        t.header.frame_id = 'base_footprint'
-        t.child_frame_id  = 'base_link'
-        t.transform.rotation.w = 1.0
-        self.static_tf.sendTransform(t)
 
     # --------------------------------------------------------------
     def handle_send_oi(self, request, response):
@@ -179,7 +172,7 @@ class RoombaUdpBridge(Node):
 
         msg = LaserScan()
         msg.header.stamp    = self.get_clock().now().to_msg()
-        msg.header.frame_id = 'base_link'
+        msg.header.frame_id = self.scan_frame
         msg.angle_min       = 0.0
         msg.angle_max       = 2.0 * math.pi
         msg.angle_increment = (2.0 * math.pi) / 360.0

@@ -27,7 +27,7 @@ idf.py build flash
 idf.py -p /dev/ttyUSB0 monitor
 ```
 
-Note: `main.cpp` passes the server IP to `bridge::init()` as a literal — update it alongside `secrets::kServerIp` if your PC's address differs.
+Note: `main.cpp` passes `secrets::kServerIp` to `bridge::init()` — set it in `secrets.hpp` and reflash to change the target.
 
 ### 2. ROS 2 nodes
 
@@ -51,7 +51,7 @@ Nav2 needs a params file: the launch default (`roomba_driver/config/nav2_params.
 | [Protocol](docs/PROTOCOL.md) | UDP port map, Roomba OI opcodes, Query List replies, LDS-02RR frame format |
 | [Setup and Build](docs/SETUP_AND_BUILD.md) | ESP-IDF build/flash/OTA, colcon build, launch and verification steps |
 | [Configuration](docs/CONFIGURATION.md) | Network/IP settings, physical constants, SLAM and Nav2 parameters |
-| [Troubleshooting](docs/TROUBLESHOOTING.md) | Missing `secrets.hpp`, Wi-Fi/OTA hang, GPIO12 boot, UDP IP mismatch, TF issues |
+| [Troubleshooting](docs/TROUBLESHOOTING.md) | Missing `secrets.hpp`, Wi-Fi/OTA boot delay, GPIO12 boot, UDP IP mismatch, TF issues |
 
 ## Legacy package
 

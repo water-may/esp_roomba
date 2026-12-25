@@ -27,6 +27,7 @@ namespace esp::bridge {
 static int s_lidar_sock     = -1;
 static int s_telemetry_sock = -1;
 static int s_heartbeat_sock = -1;
+static uint16_t s_cmd_port  = 8889; // set from bridge::init(); bound by command_listener_task
 
 static struct sockaddr_in s_lidar_addr     = {};
 static struct sockaddr_in s_telemetry_addr = {};
@@ -78,15 +79,15 @@ static void roomba_telemetry_task(void* pv) {
  * Anything else is written verbatim to UART1. Commands are dropped while the
  * failsafe is latched (the Roomba is being held stopped).
  *
- * @note The socket is bound to the literal port 8889; the cmd_port argument of
- *       init() is not used here.
+ * @note The socket binds the port passed to init() as @p cmd_port (default
+ *       caller passes 8889).
  */
 // listens command over udp and forwards to roomba
 static void command_listener_task(void* pv) {
     int sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_IP);
     struct sockaddr_in addr = {};
     addr.sin_family      = AF_INET;
-    addr.sin_port        = htons(8889);
+    addr.sin_port        = htons(s_cmd_port);
     addr.sin_addr.s_addr = htonl(INADDR_ANY);
     bind(sock, (struct sockaddr*)&addr, sizeof(addr));
 
@@ -96,7 +97,7 @@ static void command_listener_task(void* pv) {
     tv.tv_usec = 0;
     setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
-    ESP_LOGI(TAG, "Command listener on UDP 8889");
+    ESP_LOGI(TAG, "Command listener on UDP %u", (unsigned)s_cmd_port);
 
     uint8_t rx_buffer[128];
     while (true) {
@@ -216,9 +217,10 @@ static void failsafe_task(void* pv) {
  * @brief Initialises UDP sockets and starts the five bridge tasks.
  *
  * Allocates three unconnected send sockets (LiDAR 8888, telemetry 8891,
- * heartbeat 8892) and records @p vacuum / @p lidar for the failsafe and
- * SHUTDOWN paths. The host-alive timestamp is seeded to now(), giving a
- * 3 s grace window before the failsafe can fire.
+ * heartbeat 8892), stores @p cmd_port for the command listener to bind, and
+ * records @p vacuum / @p lidar for the failsafe and SHUTDOWN paths. The
+ * host-alive timestamp is seeded to now(), giving a 3 s grace window before
+ * the failsafe can fire.
  */
 void init(const char* server_ip,
           uint16_t lidar_port,
@@ -229,6 +231,7 @@ void init(const char* server_ip,
 
     s_vacuum = vacuum;
     s_lidar  = lidar;
+    s_cmd_port = cmd_port;
 
     s_last_server_ms = now_ms();   
 

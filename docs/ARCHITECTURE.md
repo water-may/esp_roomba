@@ -62,26 +62,26 @@ flowchart LR
 
 Entry point `main/main.cpp` (`app_main`), in order:
 
-1. `esp::updater::OtaManager::update_firmware(secrets::kWifiSsid, secrets::kWifiPass, secrets::kOtaUrl)` — runs synchronously on the main task before anything else; leaves Wi-Fi STA associated for the later UDP traffic.
+1. `esp::updater::OtaManager::update_firmware(secrets::kWifiSsid, secrets::kWifiPass, secrets::kOtaUrl)` — runs synchronously on the main task before anything else; leaves Wi-Fi STA associated for the later UDP traffic. Waits up to 15 s for an IP, then returns without network so the robot still boots.
 2. `esp::monitor::RemoteMonitor::init(secrets::kServerIp, 8890)` — installs a `vprintf` hook so every `ESP_LOG*` line is also sent as a UDP datagram.
 3. `esp::updater::print_current_ip()`.
 4. `new esp::roomba::Roomba(UART_NUM_1, GPIO_NUM_25, GPIO_NUM_22, GPIO_NUM_4); vacuum->init();` — configures BRC, UART1, then `wake()`, `start()` (128), `safeMode()` (131).
 5. `new esp::lidar::LDS02RR(lidar_cfg)` with UART2, RX GPIO12, TX unused, PWM GPIO13, 115200, duty 0.65.
-6. `esp::bridge::init("192.168.178.62", 8888, 8889, 8891, vacuum, lidar)` — creates sockets and the five bridge tasks.
+6. `esp::bridge::init(secrets::kServerIp, 8888, 8889, 8891, vacuum, lidar)` — stores the command port, creates sockets and starts the five bridge tasks.
 7. `lidar->setScanCallback(esp::bridge::udp_ros_publisher); lidar->start();`
 
 ### FreeRTOS tasks
 
 | Task | Created in | Stack | Priority | Behaviour |
 |---|---|---|---|---|
-| `cmd_listener` | `server_bridge.cpp` | 4096 | 5 | `recvfrom` on UDP 8889 (1 s recv timeout). Handles `REBOOT` (`esp_restart`) and `SHUTDOWN` (lidar stop, Roomba `powerDown`, `esp_deep_sleep_start`), otherwise writes payload bytes to UART1. Drops commands while `s_in_failsafe` is set. Marks server alive on every packet. |
+| `cmd_listener` | `server_bridge.cpp` | 4096 | 5 | `recvfrom` on the command port passed to `init()` (8889 from `main.cpp`, 1 s recv timeout). Handles `REBOOT` (`esp_restart`) and `SHUTDOWN` (lidar stop, Roomba `powerDown`, `esp_deep_sleep_start`), otherwise writes payload bytes to UART1. Drops commands while `s_in_failsafe` is set. Marks server alive on every packet. |
 | `hb_listener` | `server_bridge.cpp` | 4096 | 5 | `recvfrom` on UDP 8890, payload ignored, marks server alive. |
 | `telemetry_out` | `server_bridge.cpp` | 4096 | 4 | `uart_read_bytes(UART_NUM_1, ..., 20 ms)` and forwards raw bytes to UDP 8891. |
 | `hb_sender` | `server_bridge.cpp` | 4096 | 3 | Sends one byte `0xFE` to UDP 8892 every 1000 ms. |
 | `failsafe` | `server_bridge.cpp` | 4096 | 2 | Polls every 200 ms, see state machine below. |
 | `lds02rr_reader` | `lds02rr.cpp` `start()` | 4096 | `configMAX_PRIORITIES - 2` | Pinned to core 1; UART event queue -> `processDataChunk` -> `parseFrame` -> callback. |
 
-`wifi_ota.hpp` creates no tasks: Wi-Fi init, the `IP_EVENT_STA_GOT_IP` handler (sets an event-group bit) and the OTA download all run in `app_main` context. The LiDAR task is the only one pinned to a core.
+`wifi_ota.hpp` creates no tasks: Wi-Fi init, the `IP_EVENT_STA_GOT_IP` handler (sets an event-group bit), the 15 s association timeout (`WIFI_CONNECT_TIMEOUT_MS`) and the OTA download all run in `app_main` context. The LiDAR task is the only one pinned to a core.
 
 ### Failsafe state machine
 
@@ -108,14 +108,14 @@ Constants: `TIMEOUT_MS = 3000`, poll period 200 ms, stop-to-flag delay 50 ms. No
 | 8891 | ESP -> PC | raw Roomba UART bytes (<= 256 B per datagram) |
 | 8892 | ESP -> PC | 1 byte `0xFE`, 1 Hz |
 
-`cmd_port` is a parameter of `bridge::init()` but the command listener hardcodes 8889; only `lidar_port` and `telemetry_port` are honoured from the argument list. 8890 and 8892 are hardcoded.
+All five listeners/senders use the ports given to `bridge::init()` for 8888 (LiDAR), 8889 (commands) and 8891 (telemetry); only 8890 (heartbeat/list int) and 8892 (ESP heartbeat) are literals inside `server_bridge.cpp`.
 
 ## ROS 2 graph (active `roomba_driver` package)
 
 ```mermaid
 flowchart TB
     subgraph BRIDGE["udp_bridge node"]
-        B1["/scan pub<br/>/roomba/raw_reply pub<br/>/roomba/send_oi srv<br/>static TF base_footprint->base_link"]
+        B1["/scan pub<br/>/roomba/raw_reply pub<br/>/roomba/send_oi srv"]
     end
     subgraph HW["hardware_node node"]
         H1["/cmd_vel sub<br/>/roomba/raw_reply sub<br/>/roomba/bumper pub<br/>/roomba/encoders pub<br/>18 services"]
@@ -156,13 +156,12 @@ Typed: `/roomba/drive` (Drive), `/roomba/drive_direct` (DriveDirect), `/roomba/m
 ```
 map ──(slam_toolbox)──> odom ──(odometry_node, 5 Hz on encoder packets)──> base_footprint
                                                      │
-                          (static_transform_publisher / udp_bridge static TF)
+                                       (static_transform_publisher in bringup.launch.py)
                                                      v
-                                                 base_link ──(static, x=0.1 z=0.08)──> laser_frame
+                                 base_link ──(static, x=0.1 z=0.08)──> laser_frame
 ```
 
-- `odom -> base_footprint`: dynamic, published by `odometry_node` on every encoder reply.
-- `base_footprint -> base_link`: static identity, published by `bringup.launch.py` (`base_footprint_to_base_link`) **and** by `udp_bridge.publish_static_base_link()`.
-- `base_link -> laser_frame`: static (0.1, 0, 0.08), published only by `bringup.launch.py`. `LaserScan.header.frame_id` is `base_link`, so this transform is currently unused by the scan.
-- `bringup.launch.py` additionally publishes a static `odom -> base_footprint`, which conflicts with the dynamic one from `odometry_node` (see `TROUBLESHOOTING.md`).
+- `odom -> base_footprint`: dynamic, published by `odometry_node` on every encoder reply — the only publisher of this edge.
+- `base_footprint -> base_link`: static identity, published only by `bringup.launch.py` (`base_footprint_to_base_link`). `udp_bridge` publishes no TF.
+- `base_link -> laser_frame`: static (0.1, 0, 0.08), published only by `bringup.launch.py`. `LaserScan.header.frame_id` is `laser_frame` (the `udp_bridge` `scan_frame` parameter, default `laser_frame`).
 - `robot_state_publisher` from `roomba.urdf` is only started by the legacy `autonomy.launch.py`, not by `bringup.launch.py`.

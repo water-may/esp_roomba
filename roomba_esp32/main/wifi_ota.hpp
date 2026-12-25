@@ -49,6 +49,9 @@ void print_current_ip() {
 
 class OtaManager {
 public:
+    /** How long to wait for the station to get an IP before booting anyway. */
+    static constexpr int WIFI_CONNECT_TIMEOUT_MS = 15000;
+
     /**
      * @brief Initialises NVS + Wi-Fi STA, then checks @p url for a newer image.
      *
@@ -60,7 +63,8 @@ public:
      * @param pass Wi-Fi password (copied into wifi_config_t, truncated if too long).
      * @param url  Full URL of the .bin image (plain HTTP allowed by sdkconfig).
      *
-     * @note Blocks forever waiting for an IP if the network never associates.
+     * @note Waits up to WIFI_CONNECT_TIMEOUT_MS for an IP; on timeout it
+     *       returns early and boot continues without Wi-Fi or an OTA check.
      */
     static void update_firmware(const char* ssid, const char* pass, const char* url) {
         ESP_LOGI("OTA", "Initializing NVS Storage...");
@@ -96,8 +100,15 @@ public:
         esp_wifi_connect();
 
         ESP_LOGI("OTA", "Waiting for IP...");
-        /* portMAX_DELAY = no timeout: a Wi-Fi failure blocks the whole boot here. */
-        xEventGroupWaitBits(wifi_event_group, BIT0, pdFALSE, pdFALSE, portMAX_DELAY);
+        /* Bounded wait: if the AP is unreachable the robot still boots, just
+         * without Wi-Fi (and without an OTA check). */
+        EventBits_t bits = xEventGroupWaitBits(wifi_event_group, BIT0, pdFALSE, pdFALSE,
+                                               pdMS_TO_TICKS(WIFI_CONNECT_TIMEOUT_MS));
+        if ((bits & BIT0) == 0) {
+            ESP_LOGE("OTA", "Wi-Fi connect timed out after %d ms. Continuing boot without network.",
+                     WIFI_CONNECT_TIMEOUT_MS);
+            return;
+        }
         ESP_LOGI("OTA", "Connected! Checking for updates at %s", url);
 
         esp_http_client_config_t http_config = {};

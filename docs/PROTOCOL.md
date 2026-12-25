@@ -13,7 +13,7 @@ Everything here is read from `roomba_esp32/main/server_bridge.cpp`, `roomba_esp3
 | 8892 | `udp_bridge` | ESP32 -> PC | 1-byte `0xFE` heartbeat at 1 Hz from `hb_sender` |
 
 Notes:
-- The firmware's `bridge::init()` accepts `cmd_port` but the listener binds the literal 8889; ports 8890 and 8892 are literal constants. Only 8888 and 8891 come from the arguments.
+- The firmware's `bridge::init()` binds the command listener to the `cmd_port` argument (main.cpp passes 8889); 8888 and 8891 also come from the arguments. Ports 8890 (heartbeat/log sink) and 8892 (ESP heartbeat) are literal constants.
 - `RemoteMonitor` sends every `ESP_LOG` line to `server_ip:8890`. On the PC, port 8890 is only used as the *destination* of outgoing heartbeats and is never bound, so those log datagrams are not received by any node as written.
 - `udp_bridge` auto-updates `esp_ip` from the source address of any packet arriving on 8888 or 8892.
 - Any packet on 8889 or 8890 refreshes the ESP32 failsafe timer (`note_server_alive()`); timeout is 3000 ms.
@@ -114,6 +114,6 @@ ranges_mm = ranges_mm[180:] + ranges_mm[:180]
 quality   = quality[180:]   + quality[:180]
 ```
 
-Net effect: a point at raw LiDAR angle θ ends up at `(180 - θ) mod 360` in `/scan`. The LaserScan is stamped `angle_min = 0`, `angle_max = 2π`, `angle_increment = 2π/360`, `range_min = 0.15`, `range_max = 8.0`, `frame_id = base_link`, ranges converted mm -> m and `0` kept as `0.0`.
+Net effect: a point at raw LiDAR angle θ ends up at `(180 - θ) mod 360` in `/scan`. The LaserScan is stamped `angle_min = 0`, `angle_max = 2π`, `angle_increment = 2π/360`, `range_min = 0.15`, `range_max = 8.0`, `frame_id` from the `scan_frame` parameter (default `laser_frame`), ranges converted mm -> m and `0` kept as `0.0`.
 
 If the robot's forward axis appears rotated in SLAM/Nav2, these two lines are the first place to check — changing one requires changing the other.
