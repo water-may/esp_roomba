@@ -1,6 +1,6 @@
 # Troubleshooting
 
-Symptoms are described from the code's actual behaviour. Where a fix is named, it is the minimal change to the source; none of these are applied yet.
+Symptoms are described from the code's actual behaviour. Where a fix is named, it is the minimal change to the source; entries marked otherwise are still open in the code.
 
 ## 1. Build fails: `secrets.hpp: No such file or directory`
 
@@ -12,22 +12,22 @@ Fix:
 cd roomba_esp32/main && cp secrets.example.hpp secrets.hpp
 ```
 
-and fill in the four constants. Note `main.cpp` also hardcodes `"192.168.178.62"` for the UDP bridge, so setting only `kServerIp` is not enough for telemetry to reach a different PC.
+and fill in the four constants. `main.cpp` now passes `secrets::kServerIp` to the UDP bridge, so one value drives telemetry, LiDAR, heartbeat, logs and the OTA URL host.
 
-## 2. Robot never streams anything after power-on (Wi-Fi / OTA boot hang)
+## 2. Robot never streams anything after power-on (Wi-Fi / OTA boot delay)
 
-`OtaManager::update_firmware()` runs before the Roomba, LiDAR or bridge are touched, and it contains:
+`OtaManager::update_firmware()` runs before the Roomba, LiDAR or bridge are touched, and it waits a bounded 15 s for an IP before giving up:
 
 ```cpp
-xEventGroupWaitBits(wifi_event_group, BIT0, pdFALSE, pdFALSE, portMAX_DELAY);
+xEventGroupWaitBits(wifi_event_group, BIT0, pdFALSE, pdFALSE,
+                    pdMS_TO_TICKS(WIFI_CONNECT_TIMEOUT_MS)); // 15000 ms
 ```
 
-There is no timeout and no retry. If the SSID/password are wrong, the AP is absent, or the wrong band/2.4 GHz AP is configured, `app_main` blocks here forever — no Roomba init, no LiDAR task, no UDP, and the monitor only shows "Waiting for IP...".
+If the SSID/password are wrong, the AP is absent, or the wrong band/2.4 GHz AP is configured, `app_main` stalls for 15 s, logs `Wi-Fi connect timed out after 15000 ms. Continuing boot without network.`, and then continues to Roomba/LiDAR/UDP init — no Wi-Fi, no OTA check. A 15 s delay before the robot starts moving is the signature of this.
 
 Check in order:
-- Serial monitor at 115200 on UART0 for `OTA: Connecting to Wi-Fi...` then `OTA: Waiting for IP...` with nothing after.
-- Confirm `kWifiSsid` / `kWifiPass` in `secrets.hpp` (credentials are plaintext there; the repo does not implement WPA-Enterprise or 5 GHz).
-- Confirm the AP is reachable and the ESP32 is within range; there is no visible failure log because the event handler only sets a bit on `IP_EVENT_STA_GOT_IP`.
+- Serial monitor at 115200 on UART0 for `OTA: Connecting to Wi-Fi...` then `OTA: Waiting for IP...`.
+- A `Wi-Fi connect timed out` line means the association failed: confirm `kWifiSsid` / `kWifiPass` in `secrets.hpp` (credentials are plaintext there; the repo does not implement WPA-Enterprise or 5 GHz), and that the AP is reachable and within range. There is no retry, and the event handler only sets a bit on `IP_EVENT_STA_GOT_IP`.
 - Once associated, `print_current_ip()` logs the station IP; if that line appears, Wi-Fi is fine and the next stage is OTA.
 
 OTA-specific hang/shear:
@@ -60,23 +60,19 @@ If the robot ignores commands:
 
 Multiple independent IPs must agree; see `CONFIGURATION.md`. Failure modes:
 
-- **Firmware sends to the wrong PC:** `main.cpp` uses the literal `"192.168.178.62"`, not `secrets::kServerIp`. If the PC's IP changed, telemetry, LiDAR and heartbeat all go to the void. Symptom: ESP logs show `Heartbeat sender to UDP 8892 @ 1 Hz` but nothing arrives at the PC.
+- **Firmware sends to the wrong PC:** `main.cpp` passes `secrets::kServerIp` to the bridge, so telemetry, LiDAR, heartbeat and heartbeat destination all follow `secrets.hpp`. If the PC's IP changed and `secrets.hpp` was not reflashed, everything goes to the void. Symptom: ESP logs show `Heartbeat sender to UDP 8892 @ 1 Hz` but nothing arrives at the PC.
 - **PC sends commands to the wrong ESP:** `udp_bridge` parameter `esp_ip` defaults to `192.168.178.71`. `ros2 param get /udp_bridge esp_ip` to check.
 - **Firewall:** the PC must accept inbound UDP 8888 and 8891 and 8892, and be able to send UDP 8889/8890 to the ESP.
 - **Subnet mismatch:** both sides are on the same /24 by convention; nothing in code validates it.
 - **Self-correction:** `udp_bridge._drain_lidar()` and `_drain_hb()` set `esp_ip` to the source address of received packets, so after the first LiDAR frame or heartbeat the command destination fixes itself — *if* the defaults are wrong but the ESP can still reach the PC's 8888/8892. If both sides are pointing at the wrong peer, nothing bootstraps.
 - **Command path:** `hardware_node` calls `/roomba/send_oi` on `udp_bridge`; that sends to 8889. If `hardware_node` starts before `udp_bridge`, it blocks in `wait_for_service()` until the service appears.
+- **Port mismatch:** the firmware binds whatever `cmd_port` `main.cpp` passes to `bridge::init()` (8889), while `udp_bridge` sends commands to its `cmd_port` parameter (default 8889). If you change one, change the other and reflash.
 - **Failsafe:** if only 8890 heartbeats are missing (>3 s), the ESP stops the Roomba and drops all commands. The ESP logs `FAILSAFE: no server for N ms`. `udp_bridge` sends `0xFF` to 8890 every 200 ms via `send_heartbeat()`.
 - **Log loss is expected:** `RemoteMonitor` sends log text to PC:8890, which no node binds. Do not debug via the UDP log stream; use the serial monitor.
-- **`cmd_port` ignored:** `bridge::init()` takes `cmd_port` but the listener binds 8889 unconditionally. Changing the argument does nothing.
 
 ## 6. Duplicate TF / missing `nav2_params.yaml` in `bringup.launch.py`
 
-Two known launch defects in `roomba_driver/launch/bringup.launch.py`:
-
-**Duplicate `odom -> base_footprint`:** the launch file starts a `static_transform_publisher` named `odom_to_base_footprint` (identity), while `odometry_node` publishes a dynamic `odom -> base_footprint` from encoder odometry. Two authorities on the same transform causes TF warnings ("TF_REPEATED_DATA" / conflicting transform) and makes SLAM see a frozen origin or jitter. Likewise `base_footprint -> base_link` is published both by the launch file (`base_footprint_to_base_link`) and by `udp_bridge.publish_static_base_link()`.
-
-Fix (choose one): remove the static `odom_to_base_footprint` node from `bringup.launch.py` and the static base_footprint->base_link publish from `udp_bridge` (or drop the ones from launch). Keep exactly one publisher per edge.
+**Duplicate TF (fixed):** earlier versions launched a static `odom -> base_footprint` and also let `udp_bridge` broadcast `base_footprint -> base_link`, racing `odometry_node` and `bringup.launch.py` respectively. That is resolved: `odometry_node` is now the sole `odom -> base_footprint` authority, `bringup.launch.py` alone owns the two static transforms (`base_footprint -> base_link`, `base_link -> laser_frame`), and `udp_bridge` publishes no TF. If you still see "TF_REPEATED_DATA" warnings, an old node is running — check `ros2 node list` for a second `static_transform_publisher` or a stale `udp_bridge` instance.
 
 **Missing Nav2 params file:** `nav2_params_file` defaults to `roomba_driver/config/nav2_params.yaml`, which does not exist in the package; the only Nav2 file there is the untracked `nav2_slam_params.yaml`. Symptom: Nav2 nodes start and crash with "parameter file not found" / `Failed to load parameters`, or `use_nav2:=true` produces no behavior. Workaround: pass the real path or rename the file.
 
@@ -101,7 +97,7 @@ ros2 launch roomba_driver bringup.launch.py use_nav2:=false
 
 ## 9. Odometry drifts / scales wrong
 
-- Wheelbase inconsistency: `hardware_node.py` mixes `/cmd_vel` with 233.0 mm, `odometry_node.py` integrates with 0.235 m, `wanderer.py` assumes 235.0 mm. A mismatch here shows as turning drift.
+- Wheelbase: the active nodes now agree on 235 mm (`hardware_node.py` 235.0, `odometry_node.py` 0.235 m) per the OI spec. Legacy `roomba_core/roomba_driver.py` still mixes at 233.0 mm — if you run the legacy package, turning drift of that order is expected.
 - `odometry_node.py` constants: `WHEEL_DIAMETER_M = 0.072`, `COUNTS_PER_REV = 508.8`; `ENCODER` packets 43/44 are unpacked unsigned and unwrapped as 16-bit. If distance is off by a constant factor, verify against `wanderer.py` output, which prints `m_per_unit`.
 - In legacy `roomba_core/roomba_driver.py`, `dist_scale` is declared but never applied — distance is always `d_mm * -1 / 1000`. Changing the ROS parameter has no effect.
 

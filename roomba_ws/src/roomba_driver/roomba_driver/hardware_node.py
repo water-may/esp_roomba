@@ -76,7 +76,7 @@ class RoombaHardwareNode(Node):
         # ---- /cmd_vel ----
         self.cmd_sub = self.create_subscription(Twist, '/cmd_vel', self._on_cmd_vel, 10)
 
-        self.wheelbase_mm    = 233.0
+        self.wheelbase_mm    = 235.0  # Roomba OI spec: 235 mm wheelbase (matches WHEELBASE_M = 0.235 in odometry_node)
         self.max_wheel_mm_s  = 500
         self.cmd_vel_timeout = 0.5
         self.target_v_r      = 0

@@ -1,8 +1,10 @@
 """Bring-up launch: Roomba driver stack, SLAM and (optionally) Nav2.
 
 Starts the three roomba_driver nodes over UDP to the ESP32, publishes the
-static TF chain, and optionally includes slam_toolbox (mapping) and the Nav2
-navigation stack. Defaults: use_slam:=true, use_nav2:=true.
+static TF chain (base_footprint -> base_link -> laser_frame), and optionally
+includes slam_toolbox (mapping) and the Nav2 navigation stack.
+odom -> base_footprint is owned solely by odometry_node.
+Defaults: use_slam:=true, use_nav2:=true.
 """
 
 import os
@@ -60,15 +62,9 @@ def generate_launch_description():
         Node(
             package='tf2_ros',
             executable='static_transform_publisher',
-            name='odom_to_base_footprint',
-            # NOTE: duplicates the dynamic odom->base_footprint published by odometry_node.
-            arguments=['0', '0', '0', '0', '0', '0', 'odom', 'base_footprint'],
-        ),
-        Node(
-            package='tf2_ros',
-            executable='static_transform_publisher',
             name='base_footprint_to_base_link',
-            # NOTE: duplicates udp_bridge.publish_static_base_link().
+            # Identity fallback; base_link has no joint in the URDF. The sole
+            # publisher of base_footprint -> base_link.
             arguments=['0', '0', '0', '0', '0', '0', 'base_footprint', 'base_link'],
         ),
         Node(
@@ -83,6 +79,7 @@ def generate_launch_description():
             executable='udp_bridge',
             name='udp_bridge',
             output='screen',
+            parameters=[{'scan_frame': 'laser_frame'}],
         ),
         Node(
             package='roomba_driver',

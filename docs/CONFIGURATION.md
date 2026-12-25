@@ -9,7 +9,7 @@ There are three independent places where an IP is configured.
 | `roomba_esp32/main/secrets.hpp` (git-ignored) | `secrets::kWifiSsid`, `secrets::kWifiPass` | set by user | Wi-Fi STA credentials used by the OTA/Wi-Fi init |
 | `roomba_esp32/main/secrets.hpp` | `secrets::kServerIp` | `192.168.178.62` in the local file, `192.168.1.100` in the example | Destination IP for `RemoteMonitor` log UDP |
 | `roomba_esp32/main/secrets.hpp` | `secrets::kOtaUrl` | `http://<server-ip>:7777/roomba.bin` | OTA image URL fetched on every boot |
-| `roomba_esp32/main/main.cpp` | literal argument to `bridge::init()` | `"192.168.178.62"` | **Actual** destination IP for UDP 8888/8891/8892 and heartbeat; does not read `kServerIp` |
+| `roomba_esp32/main/main.cpp` | `secrets::kServerIp` argument to `bridge::init()` | reads `secrets.hpp` | Destination IP for UDP 8888/8891/8892 and the heartbeat |
 | `roomba_ws/src/roomba_driver/roomba_driver/udp_bridge.py` | ROS parameter `esp_ip` | `192.168.178.71` | Destination for commands (8889) and heartbeat (8890) |
 | `roomba_core/roomba_core/udp_bridge.py` | ROS parameter `esp_ip` | `192.168.178.71` (duplicate file) | same |
 
@@ -17,7 +17,7 @@ Port assignment is hardcoded in both halves — see `PROTOCOL.md`. The PC does n
 
 ### Changing the IP
 
-1. Firmware: update the string literal in `main.cpp` (and `secrets::kServerIp` so logs go to the same host), rebuild and flash or push over OTA.
+1. Firmware: set `secrets::kServerIp` in `secrets.hpp`, rebuild and flash or push over OTA. It drives the UDP destination, the log target and the OTA URL host.
 2. PC: `ros2 param set /udp_bridge esp_ip <ip>` or pass the parameter in the launch file. `udp_bridge` also adopts the source IP of any packet arriving on UDP 8888 or 8892.
 
 ### Wi-Fi / OTA-related build config
@@ -34,9 +34,7 @@ From `roomba_esp32/sdkconfig.defaults` and the generated `sdkconfig`:
 
 | Constant | Value | Location(s) |
 |---|---|---|
-| Wheelbase | **233.0 mm** | `hardware_node.py`, legacy `roomba_driver.py`, `wanderer.py` is 235.0 mm |
-| Wheelbase (odometry) | **0.235 m** | `odometry_node.py` `WHEELBASE_M` |
-| Wheelbase (comment only) | "Spec Page 5: 235.00 mm" | comment in `roomba_driver.py` |
+| Wheelbase | **235.0 mm** (0.235 m) | `hardware_node.py` (cmd_vel mixing), `odometry_node.py` `WHEELBASE_M` — unified per Roomba OI spec |
 | Wheel diameter | 0.072 m | `odometry_node.py` `WHEEL_DIAMETER_M` |
 | Counts per revolution | 508.8 | `odometry_node.py` `COUNTS_PER_REV` |
 | Meters per count | `pi * 0.072 / 508.8` | derived in `odometry_node.py` |
@@ -51,7 +49,9 @@ From `roomba_esp32/sdkconfig.defaults` and the generated `sdkconfig`:
 | Laser TF offset | x=0.1, z=0.08 | `bringup.launch.py` |
 | Scan range | 0.15 m .. 8.0 m, 360 bins | `udp_bridge.py`, both slam configs |
 
-Wheelbase is inconsistent across the three odometry consumers (233.0 mm vs 235.0 mm vs 0.235 m). `hardware_node.py` uses 233.0 for `/cmd_vel` mixing, `odometry_node.py` uses 0.235 for the differential odometry, `wanderer.py` mirrors 235.0 for commanded-motion integration.
+The active `roomba_driver` nodes both use the OI spec wheelbase of 235 mm (`hardware_node.py` for `/cmd_vel` mixing, `odometry_node.py` `WHEELBASE_M = 0.235`). Legacy `roomba_core/roomba_driver.py` still uses 233.0 mm and `wanderer.py` 235.0 mm; ignore them unless you run the legacy package.
+
+`udp_bridge` also has a `scan_frame` ROS parameter (default `laser_frame`); `bringup.launch.py` sets it explicitly. The `esp_ip` parameter is described above.
 
 ### Calibration parameters
 

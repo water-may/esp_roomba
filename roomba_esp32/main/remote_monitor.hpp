@@ -29,11 +29,18 @@ private:
     /**
      * @brief vprintf hook: forwards to the previous logger, then ships the line over UDP.
      *
+     * The argument list is consumed by whichever formatter runs, so a va_copy()
+     * is taken up front and each consumer gets its own copy.
+     *
      * @param fmt  printf-style format string.
      * @param args Argument list.
      * @return Number of characters written by the original logger.
      */
     static int udp_log_vprintf(const char *fmt, va_list args) {
+        /* Both formatters consume their va_list: one copy per consumer. */
+        va_list args_copy;
+        va_copy(args_copy, args);
+
         int len = 0;
         if (default_vprintf) {
             len = default_vprintf(fmt, args);
@@ -41,12 +48,14 @@ private:
 
         if (udp_sock >= 0) {
             char log_buffer[256]; // fixed stack buffer: long lines are clipped, never split
-            int res = vsnprintf(log_buffer, sizeof(log_buffer), fmt, args);
+            int res = vsnprintf(log_buffer, sizeof(log_buffer), fmt, args_copy);
             if (res > 0) {
                 int send_len = (res < sizeof(log_buffer)) ? res : sizeof(log_buffer) - 1;
                 sendto(udp_sock, log_buffer, send_len, 0, (struct sockaddr *)&dest_addr, sizeof(dest_addr));
             }
         }
+        va_end(args_copy);
+
         return len;
     }
 

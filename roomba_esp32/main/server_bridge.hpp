@@ -18,8 +18,7 @@ namespace esp::bridge {
  *
  * @param server_ip      IPv4 address of the ROS 2 host (dotted quad).
  * @param lidar_port     Destination port for LidarScan datagrams (8888).
- * @param cmd_port       Reserved for the command listener; the listener
- *                       currently binds 8889 unconditionally and ignores this.
+ * @param cmd_port       UDP port the command listener binds (caller passes 8889).
  * @param telemetry_port Destination port for raw Roomba UART bytes (8891).
  * @param vacuum         Roomba instance used by the failsafe and SHUTDOWN paths.
  * @param lidar          LiDAR instance stopped on SHUTDOWN.

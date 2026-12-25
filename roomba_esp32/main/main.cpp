@@ -39,7 +39,7 @@ extern "C" void app_main() {
     auto* lidar = new esp::lidar::LDS02RR(lidar_cfg);
 
     // Init bridge: Server IP, LiDAR Port, Command Port, Roomba Telemetry Port
-    esp::bridge::init("192.168.178.62", 8888, 8889, 8891, vacuum, lidar);
+    esp::bridge::init(secrets::kServerIp, 8888, 8889, 8891, vacuum, lidar);
 
     lidar->setScanCallback(esp::bridge::udp_ros_publisher);
     lidar->start();
