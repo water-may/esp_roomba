@@ -19,17 +19,17 @@ flowchart LR
         LIDAR["LDS-02RR LiDAR<br/>115200 8N1 + PWM motor"]
     end
 
-    subgraph ESP["ESP32 — ESP-IDF firmware (roomba_esp32/main)"]
+    subgraph ESP["ESP32 - ESP-IDF firmware (roomba_esp32/main)"]
         WAKE["BRC pin<br/>GPIO4 open-drain"]
         R1["UART1<br/>TX=GPIO25, RX=GPIO22"]
         R2["UART2<br/>RX=GPIO12, PWM=GPIO13"]
         BRIDGE["server_bridge.cpp<br/>FreeRTOS tasks"]
-        LDS["lds02rr.cpp<br/>47-byte parser -> LidarScan"]
+        LDS["lds02rr.cpp<br/>47-byte parser to LidarScan"]
         OTA["wifi_ota.hpp<br/>Wi-Fi STA + HTTPS OTA"]
-        MON["remote_monitor.hpp<br/>ESP_LOG -> UDP"]
+        MON["remote_monitor.hpp<br/>ESP_LOG to UDP"]
     end
 
-    subgraph PC["PC — ROS 2 (roomba_ws)"]
+    subgraph PC["PC - ROS 2 (roomba_ws)"]
         UDP["udp_bridge<br/>node"]
         HW["hardware_node<br/>node"]
         ODOM["odometry_node<br/>node"]
@@ -42,7 +42,8 @@ flowchart LR
     R2 -->|"PWM duty 0.65"| LIDAR
     WAKE -->|"500 ms low pulse"| OI
     R1 <--> BRIDGE
-    R2 --> LDS --> BRIDGE
+    R2 --> LDS
+    LDS --> BRIDGE
     BRIDGE -->|"UDP 8888 LiDAR<br/>UDP 8891 telemetry<br/>UDP 8892 heartbeat 0xFE"| UDP
     UDP -->|"UDP 8889 commands<br/>UDP 8890 heartbeat 0xFF"| BRIDGE
     OTA -.->|"HTTP OTA :7777/roomba.bin"| PC
@@ -51,10 +52,10 @@ flowchart LR
     UDP -->|"/scan"| SLAM
     UDP -->|"/scan"| NAV2
     UDP -->|"/roomba/raw_reply"| HW
-    UDP -->|"/roomba/send_oi srv"| HW
+    HW -->|"/roomba/send_oi srv"| UDP
     HW -->|"/roomba/encoders"| ODOM
-    HW -->|"/cmd_vel sub"| NAV2
-    ODOM -->|"/odom + TF odom->base_footprint"| SLAM
+    NAV2 -->|"/cmd_vel"| HW
+    ODOM -->|"/odom + TF odom to base_footprint"| SLAM
     ODOM -->|"/odom"| NAV2
 ```
 
@@ -90,10 +91,10 @@ Entry point `main/main.cpp` (`app_main`), in order:
 ```mermaid
 stateDiagram-v2
     [*] --> NORMAL
-    NORMAL --> NORMAL: since <= 3000 ms
-    NORMAL --> FAILSAFE: since > 3000 ms<br/>Roomba::stop() (DriveDirect 0,0)<br/>s_in_failsafe = true
-    FAILSAFE --> FAILSAFE: since > 3000 ms<br/>commands dropped in cmd_listener
-    FAILSAFE --> NORMAL: since <= 3000 ms<br/>wake() + start() + safeMode()<br/>s_in_failsafe = false
+    NORMAL --> NORMAL : since <= 3000 ms
+    NORMAL --> FAILSAFE : since > 3000 ms / Roomba.stop() (DriveDirect 0,0) / s_in_failsafe = true
+    FAILSAFE --> FAILSAFE : since > 3000 ms / commands dropped in cmd_listener
+    FAILSAFE --> NORMAL : since <= 3000 ms / wake() + start() + safeMode() / s_in_failsafe = false
 ```
 
 Constants: `TIMEOUT_MS = 3000`, poll period 200 ms, stop-to-flag delay 50 ms. Note the working tree currently recovers into `safeMode()` (131), not `fullMode()` (132), while the Python driver initialises the Roomba into FULL (132).
@@ -115,18 +116,18 @@ Constants: `TIMEOUT_MS = 3000`, poll period 200 ms, stop-to-flag delay 50 ms. No
 ```mermaid
 flowchart TB
     subgraph BRIDGE["udp_bridge node"]
-        B1["/scan pub<br/>/roomba/raw_reply pub<br/>/roomba/send_oi srv<br/>static TF base_footprint->base_link"]
+        B1["/scan pub<br/>/roomba/raw_reply pub<br/>/roomba/send_oi srv<br/>static TF base_footprint to base_link"]
     end
     subgraph HW["hardware_node node"]
         H1["/cmd_vel sub<br/>/roomba/raw_reply sub<br/>/roomba/bumper pub<br/>/roomba/encoders pub<br/>18 services"]
     end
     subgraph ODOM["odometry_node node"]
-        O1["/roomba/encoders sub<br/>/odom pub<br/>TF odom->base_footprint"]
+        O1["/roomba/encoders sub<br/>/odom pub<br/>TF odom to base_footprint"]
     end
     B1 -->|"/roomba/raw_reply"| H1
     H1 -->|"/roomba/send_oi"| B1
     H1 -->|"/roomba/encoders"| O1
-    H1 -->|"/cmd_vel"| NAV["Nav2"]
+    NAV["Nav2"] -->|"/cmd_vel"| H1
     B1 -->|"/scan"| SLAM["slam_toolbox mapping"]
     B1 -->|"/scan"| NAV
     O1 -->|"/odom"| SLAM
@@ -153,7 +154,7 @@ Typed: `/roomba/drive` (Drive), `/roomba/drive_direct` (DriveDirect), `/roomba/m
 
 ### TF tree
 
-```
+```text
 map ──(slam_toolbox)──> odom ──(odometry_node, 5 Hz on encoder packets)──> base_footprint
                                                      │
                           (static_transform_publisher / udp_bridge static TF)
